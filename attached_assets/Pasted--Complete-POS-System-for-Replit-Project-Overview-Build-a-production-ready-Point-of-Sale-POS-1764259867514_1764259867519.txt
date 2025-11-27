@@ -1,0 +1,833 @@
+# Complete POS System for Replit
+
+## Project Overview
+Build a production-ready Point of Sale (POS) system for a lounge in Kericho, Kenya. The system handles liquor/club drinks, food, and nyama choma sales with M-Pesa integration, inventory management, and eTIMS tax compliance.
+
+**Business Model:** KES 60,000 one-time payment + optional KES 2,000 maintenance
+
+---
+
+## Tech Stack
+
+### Backend
+- **Framework:** Node.js with Express.js
+- **Database:** PostgreSQL (primary), Redis (optional for caching)
+- **Authentication:** JWT tokens with bcrypt password hashing
+- **Real-time:** Socket.io for WebSocket communication
+- **API:** RESTful architecture with JSON responses
+
+### Frontend
+- **Framework:** React 18+ with TypeScript
+- **Routing:** React Router v6
+- **State Management:** React Context API + React Query
+- **Styling:** Tailwind CSS
+- **HTTP Client:** Axios
+- **Real-time:** Socket.io-client
+
+### External APIs
+- **M-Pesa:** Safaricom Daraja API (STK Push)
+- **Tax:** KRA eTIMS integration (Phase 2)
+
+---
+
+## Database Schema
+
+### Users Table
+```sql
+CREATE TABLE users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  username VARCHAR(50) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  full_name VARCHAR(100) NOT NULL,
+  phone VARCHAR(15),
+  email VARCHAR(100),
+  role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'cashier', 'waiter', 'bartender', 'kitchen')),
+  status VARCHAR(20) DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Categories Table
+```sql
+CREATE TABLE categories (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name VARCHAR(100) NOT NULL,
+  description TEXT,
+  icon VARCHAR(50),
+  color VARCHAR(20),
+  display_order INTEGER DEFAULT 0,
+  parent_category_id UUID REFERENCES categories(id) ON DELETE SET NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Products Table
+```sql
+CREATE TABLE products (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name VARCHAR(200) NOT NULL,
+  category_id UUID REFERENCES categories(id) ON DELETE SET NULL,
+  description TEXT,
+  price DECIMAL(10, 2) NOT NULL,
+  cost_price DECIMAL(10, 2),
+  image_url VARCHAR(500),
+  stock_enabled BOOLEAN DEFAULT true,
+  available BOOLEAN DEFAULT true,
+  tax_rate DECIMAL(5, 2) DEFAULT 16.00,
+  preparation_time_minutes INTEGER DEFAULT 10,
+  is_popular BOOLEAN DEFAULT false,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Product Modifiers Table
+```sql
+CREATE TABLE product_modifiers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id UUID REFERENCES products(id) ON DELETE CASCADE,
+  name VARCHAR(100) NOT NULL,
+  options JSONB NOT NULL,
+  required BOOLEAN DEFAULT false
+);
+```
+
+### Tables Table
+```sql
+CREATE TABLE tables (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name VARCHAR(50) NOT NULL,
+  capacity INTEGER NOT NULL,
+  section VARCHAR(50) CHECK (section IN ('indoor', 'outdoor', 'vip', 'bar', 'takeaway')),
+  status VARCHAR(50) DEFAULT 'available' CHECK (status IN ('available', 'occupied', 'reserved', 'cleaning')),
+  position_x DECIMAL(10, 2),
+  position_y DECIMAL(10, 2),
+  assigned_waiter_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  current_order_id UUID,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Reservations Table
+```sql
+CREATE TABLE reservations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  table_id UUID REFERENCES tables(id) ON DELETE CASCADE,
+  customer_name VARCHAR(100) NOT NULL,
+  customer_phone VARCHAR(15) NOT NULL,
+  party_size INTEGER NOT NULL,
+  reservation_date DATE NOT NULL,
+  reservation_time TIME NOT NULL,
+  status VARCHAR(50) DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'seated', 'cancelled', 'no_show')),
+  notes TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Orders Table
+```sql
+CREATE TABLE orders (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_number VARCHAR(50) UNIQUE NOT NULL,
+  table_id UUID REFERENCES tables(id) ON DELETE SET NULL,
+  order_type VARCHAR(50) DEFAULT 'dine_in' CHECK (order_type IN ('dine_in', 'takeaway', 'delivery')),
+  waiter_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  customer_id UUID REFERENCES customers(id) ON DELETE SET NULL,
+  status VARCHAR(50) DEFAULT 'draft' CHECK (status IN ('draft', 'pending', 'preparing', 'ready', 'served', 'paid', 'cancelled')),
+  payment_status VARCHAR(50) DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid', 'partial', 'paid', 'refunded')),
+  subtotal DECIMAL(10, 2) DEFAULT 0,
+  tax_amount DECIMAL(10, 2) DEFAULT 0,
+  discount_amount DECIMAL(10, 2) DEFAULT 0,
+  tip_amount DECIMAL(10, 2) DEFAULT 0,
+  total_amount DECIMAL(10, 2) DEFAULT 0,
+  notes TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  sent_to_kitchen_at TIMESTAMP,
+  completed_at TIMESTAMP,
+  paid_at TIMESTAMP
+);
+```
+
+### Order Items Table
+```sql
+CREATE TABLE order_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id UUID REFERENCES orders(id) ON DELETE CASCADE,
+  product_id UUID REFERENCES products(id) ON DELETE SET NULL,
+  quantity INTEGER NOT NULL DEFAULT 1,
+  unit_price DECIMAL(10, 2) NOT NULL,
+  modifiers JSONB,
+  special_instructions TEXT,
+  station VARCHAR(50) CHECK (station IN ('kitchen', 'bar', 'grill')),
+  status VARCHAR(50) DEFAULT 'pending' CHECK (status IN ('pending', 'preparing', 'ready', 'served')),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Payments Table
+```sql
+CREATE TABLE payments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id UUID REFERENCES orders(id) ON DELETE CASCADE,
+  payment_method VARCHAR(50) NOT NULL CHECK (payment_method IN ('cash', 'mpesa_stk', 'mpesa_paybill', 'mpesa_till', 'card', 'credit_account')),
+  amount DECIMAL(10, 2) NOT NULL,
+  status VARCHAR(50) DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'failed', 'refunded')),
+  transaction_reference VARCHAR(100),
+  customer_phone VARCHAR(15),
+  cashier_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Inventory Items Table
+```sql
+CREATE TABLE inventory_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name VARCHAR(200) NOT NULL,
+  sku VARCHAR(100) UNIQUE,
+  category VARCHAR(100),
+  unit_of_measure VARCHAR(50) CHECK (unit_of_measure IN ('pieces', 'kg', 'liters', 'bottles')),
+  current_stock DECIMAL(10, 2) DEFAULT 0,
+  minimum_stock DECIMAL(10, 2) DEFAULT 0,
+  maximum_stock DECIMAL(10, 2),
+  cost_per_unit DECIMAL(10, 2),
+  supplier_id UUID,
+  expiry_date DATE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Stock Movements Table
+```sql
+CREATE TABLE stock_movements (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  inventory_item_id UUID REFERENCES inventory_items(id) ON DELETE CASCADE,
+  movement_type VARCHAR(50) CHECK (movement_type IN ('purchase', 'sale', 'adjustment', 'waste', 'transfer')),
+  quantity DECIMAL(10, 2) NOT NULL,
+  reason TEXT,
+  reference_id UUID,
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Recipes Table
+```sql
+CREATE TABLE recipes (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id UUID REFERENCES products(id) ON DELETE CASCADE,
+  inventory_item_id UUID REFERENCES inventory_items(id) ON DELETE CASCADE,
+  quantity_required DECIMAL(10, 2) NOT NULL
+);
+```
+
+### Customers Table
+```sql
+CREATE TABLE customers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  phone VARCHAR(15) UNIQUE NOT NULL,
+  name VARCHAR(100),
+  email VARCHAR(100),
+  birthday DATE,
+  loyalty_points INTEGER DEFAULT 0,
+  total_spent DECIMAL(10, 2) DEFAULT 0,
+  visit_count INTEGER DEFAULT 0,
+  notes TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Loyalty Transactions Table
+```sql
+CREATE TABLE loyalty_transactions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  customer_id UUID REFERENCES customers(id) ON DELETE CASCADE,
+  order_id UUID REFERENCES orders(id) ON DELETE SET NULL,
+  points_change INTEGER NOT NULL,
+  reason TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Shifts Table
+```sql
+CREATE TABLE shifts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  clock_in TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  clock_out TIMESTAMP,
+  break_duration_minutes INTEGER DEFAULT 0,
+  notes TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Settings Table
+```sql
+CREATE TABLE settings (
+  key VARCHAR(100) PRIMARY KEY,
+  value JSONB NOT NULL,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### Audit Log Table
+```sql
+CREATE TABLE audit_log (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  action VARCHAR(100) NOT NULL,
+  table_name VARCHAR(100),
+  record_id UUID,
+  old_value JSONB,
+  new_value JSONB,
+  ip_address VARCHAR(50),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+---
+
+## Backend API Endpoints
+
+### Authentication
+- `POST /api/auth/login` - Login with username/password
+- `POST /api/auth/logout` - Logout and invalidate token
+- `POST /api/auth/refresh-token` - Refresh JWT token
+- `GET /api/auth/me` - Get current user info
+- `POST /api/auth/change-password` - Change password
+
+### Users
+- `GET /api/users` - List all users (admin only)
+- `GET /api/users/:id` - Get user by ID
+- `POST /api/users` - Create new user (admin only)
+- `PUT /api/users/:id` - Update user (admin only)
+- `DELETE /api/users/:id` - Delete user (admin only)
+- `POST /api/users/:id/clock-in` - Clock in for shift
+- `POST /api/users/:id/clock-out` - Clock out from shift
+- `GET /api/users/:id/shifts` - Get user shift history
+
+### Categories
+- `GET /api/categories` - List all categories
+- `GET /api/categories/:id` - Get category by ID
+- `POST /api/categories` - Create category (admin only)
+- `PUT /api/categories/:id` - Update category (admin only)
+- `DELETE /api/categories/:id` - Delete category (admin only)
+
+### Products
+- `GET /api/products` - List all products (with filters)
+- `GET /api/products/:id` - Get product by ID
+- `POST /api/products` - Create product (admin only)
+- `PUT /api/products/:id` - Update product (admin only)
+- `DELETE /api/products/:id` - Delete product (admin only)
+- `GET /api/products/category/:categoryId` - Get products by category
+- `POST /api/products/:id/toggle-availability` - Toggle product availability
+- `POST /api/products/bulk-import` - Bulk import products from CSV
+
+### Tables
+- `GET /api/tables` - List all tables
+- `GET /api/tables/:id` - Get table by ID
+- `POST /api/tables` - Create table (admin only)
+- `PUT /api/tables/:id` - Update table (admin only)
+- `DELETE /api/tables/:id` - Delete table (admin only)
+- `PUT /api/tables/:id/status` - Update table status
+- `POST /api/tables/merge` - Merge multiple tables
+- `POST /api/tables/:id/transfer-order` - Transfer order to another table
+
+### Reservations
+- `GET /api/reservations` - List all reservations
+- `GET /api/reservations/:id` - Get reservation by ID
+- `POST /api/reservations` - Create reservation
+- `PUT /api/reservations/:id` - Update reservation
+- `DELETE /api/reservations/:id` - Cancel reservation
+- `GET /api/reservations/date/:date` - Get reservations for specific date
+
+### Orders
+- `GET /api/orders` - List all orders (with filters)
+- `GET /api/orders/:id` - Get order by ID
+- `POST /api/orders` - Create new order
+- `PUT /api/orders/:id` - Update order
+- `DELETE /api/orders/:id` - Void order (with approval)
+- `POST /api/orders/:id/items` - Add items to order
+- `PUT /api/orders/:id/items/:itemId` - Update order item
+- `DELETE /api/orders/:id/items/:itemId` - Remove order item
+- `POST /api/orders/:id/send-to-kitchen` - Send order to kitchen
+- `PUT /api/orders/:id/items/:itemId/status` - Update item status (preparing, ready)
+- `GET /api/orders/table/:tableId/current` - Get current order for table
+- `GET /api/orders/active` - Get all active orders
+
+### Payments
+- `POST /api/payments/cash` - Process cash payment
+- `POST /api/payments/mpesa-stk` - Initiate M-Pesa STK Push
+- `POST /api/payments/mpesa-manual` - Record manual M-Pesa payment
+- `GET /api/payments/mpesa-status/:checkoutRequestId` - Check M-Pesa payment status
+- `POST /api/payments/mpesa-callback` - M-Pesa webhook callback
+- `POST /api/payments/split` - Process split payment
+- `POST /api/payments/:id/refund` - Process refund
+- `POST /api/payments/:id/receipt` - Generate/send receipt
+
+### Kitchen Display
+- `GET /api/kitchen/orders` - Get active orders for kitchen/bar
+- `PUT /api/kitchen/orders/:orderId/items/:itemId/preparing` - Mark item as preparing
+- `PUT /api/kitchen/orders/:orderId/items/:itemId/ready` - Mark item as ready
+- **WebSocket:** `ws://your-url/kitchen` - Real-time kitchen updates
+
+### Inventory
+- `GET /api/inventory` - List all inventory items
+- `GET /api/inventory/:id` - Get inventory item by ID
+- `POST /api/inventory` - Create inventory item (admin only)
+- `PUT /api/inventory/:id` - Update inventory item (admin only)
+- `DELETE /api/inventory/:id` - Delete inventory item (admin only)
+- `POST /api/inventory/:id/stock-in` - Record stock received
+- `POST /api/inventory/:id/stock-out` - Record stock used/sold
+- `GET /api/inventory/low-stock` - Get low stock items
+- `GET /api/inventory/movements/:id` - Get stock movement history
+
+### Customers
+- `GET /api/customers` - List all customers
+- `GET /api/customers/:id` - Get customer by ID
+- `POST /api/customers` - Create customer
+- `PUT /api/customers/:id` - Update customer
+- `DELETE /api/customers/:id` - Delete customer
+- `GET /api/customers/phone/:phone` - Find customer by phone
+- `GET /api/customers/:id/orders` - Get customer order history
+- `POST /api/customers/:id/loyalty/earn` - Award loyalty points
+- `POST /api/customers/:id/loyalty/redeem` - Redeem loyalty points
+
+### Reports
+- `GET /api/reports/sales/daily` - Daily sales summary
+- `GET /api/reports/sales/range` - Sales by date range (?start=DATE&end=DATE)
+- `GET /api/reports/sales/by-category` - Sales breakdown by category
+- `GET /api/reports/sales/by-product` - Sales breakdown by product
+- `GET /api/reports/sales/by-payment-method` - Payment method breakdown
+- `GET /api/reports/sales/by-staff` - Sales by staff member
+- `GET /api/reports/financial/summary` - Financial summary (revenue, profit, tax)
+- `GET /api/reports/inventory/current` - Current inventory levels
+- `GET /api/reports/inventory/movements` - Inventory movement report
+- `GET /api/reports/staff/performance` - Staff performance metrics
+- `GET /api/reports/customers/summary` - Customer statistics
+- `POST /api/reports/export` - Export report to PDF/Excel
+
+### Settings
+- `GET /api/settings` - Get all settings
+- `PUT /api/settings/:key` - Update specific setting
+- `POST /api/settings/backup` - Create data backup
+
+### eTIMS (Phase 2)
+- `POST /api/etims/invoice` - Generate and submit invoice to KRA
+- `GET /api/etims/invoices` - List all eTIMS invoices
+- `GET /api/etims/invoices/:id` - Get specific invoice
+- `POST /api/etims/credit-note` - Generate credit note for refund
+- `GET /api/etims/z-report` - Generate daily Z-report
+
+---
+
+## M-Pesa Integration (Daraja API)
+
+### Setup
+1. Register at https://developer.safaricom.co.ke
+2. Create app and get credentials:
+   - Consumer Key
+   - Consumer Secret
+   - Shortcode
+   - Passkey (for STK Push)
+3. Set up callback URL (public-facing)
+
+### Implementation Flow
+
+#### Step 1: Get Access Token
+```javascript
+const getAccessToken = async () => {
+  const auth = Buffer.from(`${consumerKey}:${consumerSecret}`).toString('base64');
+  const response = await axios.get(
+    'https://api.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials',
+    {
+      headers: { Authorization: `Basic ${auth}` }
+    }
+  );
+  return response.data.access_token;
+};
+```
+
+#### Step 2: Initiate STK Push
+```javascript
+const initiateSTKPush = async (phoneNumber, amount, orderId) => {
+  const token = await getAccessToken();
+  const timestamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, -3);
+  const password = Buffer.from(
+    `${shortcode}${passkey}${timestamp}`
+  ).toString('base64');
+
+  const response = await axios.post(
+    'https://api.safaricom.co.ke/mpesa/stkpush/v1/processrequest',
+    {
+      BusinessShortCode: shortcode,
+      Password: password,
+      Timestamp: timestamp,
+      TransactionType: 'CustomerPayBillOnline',
+      Amount: amount,
+      PartyA: phoneNumber,
+      PartyB: shortcode,
+      PhoneNumber: phoneNumber,
+      CallBackURL: `${baseURL}/api/payments/mpesa-callback`,
+      AccountReference: `Order-${orderId}`,
+      TransactionDesc: 'Lounge Payment'
+    },
+    {
+      headers: { Authorization: `Bearer ${token}` }
+    }
+  );
+
+  return response.data;
+};
+```
+
+#### Step 3: Handle Callback
+```javascript
+app.post('/api/payments/mpesa-callback', async (req, res) => {
+  const { Body } = req.body;
+  const { stkCallback } = Body;
+  
+  if (stkCallback.ResultCode === 0) {
+    // Payment successful
+    const metadata = stkCallback.CallbackMetadata.Item;
+    const amount = metadata.find(item => item.Name === 'Amount').Value;
+    const mpesaCode = metadata.find(item => item.Name === 'MpesaReceiptNumber').Value;
+    const phone = metadata.find(item => item.Name === 'PhoneNumber').Value;
+    
+    // Update payment status in database
+    await updatePaymentStatus(stkCallback.CheckoutRequestID, {
+      status: 'completed',
+      transaction_reference: mpesaCode,
+      customer_phone: phone
+    });
+    
+    // Emit WebSocket event for real-time UI update
+    io.emit('payment:success', {
+      checkoutRequestId: stkCallback.CheckoutRequestID,
+      mpesaCode,
+      amount
+    });
+  } else {
+    // Payment failed
+    await updatePaymentStatus(stkCallback.CheckoutRequestID, {
+      status: 'failed',
+      error: stkCallback.ResultDesc
+    });
+    
+    io.emit('payment:failed', {
+      checkoutRequestId: stkCallback.CheckoutRequestID,
+      reason: stkCallback.ResultDesc
+    });
+  }
+  
+  res.json({ ResultCode: 0, ResultDesc: 'Accepted' });
+});
+```
+
+---
+
+## Frontend Structure
+
+### Pages/Routes
+- `/login` - Login page
+- `/` - Dashboard (redirect based on role)
+- `/pos` - Main POS interface (cashier/waiter)
+- `/tables` - Table management view
+- `/kitchen` - Kitchen Display System
+- `/menu` - Menu management (admin)
+- `/inventory` - Inventory management (admin)
+- `/customers` - Customer database
+- `/reports` - Reports and analytics
+- `/settings` - System settings (admin)
+- `/staff` - Staff management (admin)
+
+### Key Components to Build
+
+#### POS Interface
+- Table grid/list view
+- Order creation form
+- Item selection (search, categories, quick add)
+- Order item list with modifiers
+- Payment modal (cash, M-Pesa options)
+- Receipt preview/print
+
+#### Kitchen Display
+- Real-time order cards
+- Color-coded by wait time
+- Filter by station (kitchen, bar, grill)
+- Item status buttons (preparing, ready)
+- Audio alerts for new orders
+
+#### Payment Flow
+- Payment method selection (cash/M-Pesa)
+- M-Pesa phone number input with validation
+- Waiting state with spinner
+- Success/failure modals
+- Split payment interface
+- Receipt options (print, SMS, email)
+
+#### Menu Management
+- Category CRUD
+- Product CRUD with image upload
+- Bulk import from CSV
+- Stock availability toggle
+- Modifier management
+
+#### Reports Dashboard
+- Date range selector
+- Sales charts (daily, category, product)
+- Key metrics cards (revenue, orders, avg bill)
+- Export buttons (PDF, Excel)
+
+### State Management Structure
+```typescript
+// AuthContext
+interface AuthState {
+  user: User | null;
+  token: string | null;
+  login: (username: string, password: string) => Promise<void>;
+  logout: () => void;
+}
+
+// OrderContext
+interface OrderState {
+  currentOrder: Order | null;
+  createOrder: (tableId: string) => void;
+  addItem: (productId: string, modifiers?: any) => void;
+  removeItem: (itemId: string) => void;
+  sendToKitchen: () => Promise<void>;
+  processPayment: (method: string, data: any) => Promise<void>;
+}
+
+// InventoryContext
+interface InventoryState {
+  items: InventoryItem[];
+  lowStockItems: InventoryItem[];
+  updateStock: (itemId: string, quantity: number) => Promise<void>;
+}
+```
+
+---
+
+## Security Requirements
+
+### Authentication
+- JWT tokens with 8-hour expiry
+- Refresh token mechanism
+- Secure password hashing (bcrypt, salt rounds: 10)
+- HTTPS only in production
+- CORS configuration
+
+### Authorization
+- Role-based access control (RBAC)
+- Route guards on frontend
+- Middleware checks on backend
+- Audit logging for sensitive actions
+
+### Data Protection
+- Encrypt sensitive data at rest
+- Sanitize user inputs
+- SQL injection prevention (use parameterized queries)
+- XSS prevention
+- Rate limiting on API endpoints
+
+---
+
+## Deployment Configuration
+
+### Environment Variables
+```env
+# Database
+DATABASE_URL=postgresql://user:password@host:5432/pos_db
+REDIS_URL=redis://localhost:6379
+
+# JWT
+JWT_SECRET=your-secret-key-change-this
+JWT_EXPIRY=8h
+
+# M-Pesa (Sandbox)
+MPESA_CONSUMER_KEY=your-consumer-key
+MPESA_CONSUMER_SECRET=your-consumer-secret
+MPESA_SHORTCODE=your-shortcode
+MPESA_PASSKEY=your-passkey
+MPESA_CALLBACK_URL=https://your-domain.com/api/payments/mpesa-callback
+
+# M-Pesa (Production) - use different vars for production
+MPESA_ENV=sandbox
+MPESA_PROD_CONSUMER_KEY=
+MPESA_PROD_CONSUMER_SECRET=
+
+# eTIMS (Phase 2)
+ETIMS_URL=https://etims.kra.go.ke/api
+ETIMS_CU_SERIAL=
+ETIMS_CU_INVOICE_NUMBER=
+
+# App
+NODE_ENV=development
+PORT=3000
+FRONTEND_URL=http://localhost:5173
+
+# File Storage
+UPLOAD_DIR=./uploads
+MAX_FILE_SIZE=5MB
+```
+
+### Production Checklist
+- [ ] Set NODE_ENV=production
+- [ ] Use production M-Pesa credentials
+- [ ] Enable HTTPS
+- [ ] Set up PostgreSQL backups
+- [ ] Configure CORS for production domain
+- [ ] Set up error logging (Sentry, LogRocket)
+- [ ] Enable rate limiting
+- [ ] Set up monitoring (uptime, performance)
+- [ ] Configure email/SMS for notifications
+- [ ] Set up automated backups
+- [ ] Test eTIMS integration thoroughly
+
+---
+
+## Testing Requirements
+
+### Backend Tests
+- Unit tests for business logic
+- Integration tests for API endpoints
+- M-Pesa callback handling tests
+- Database transaction tests
+
+### Frontend Tests
+- Component unit tests
+- Integration tests for flows
+- E2E tests for critical paths (order creation, payment)
+
+### Test Scenarios
+1. Complete order flow (table selection → add items → send to kitchen → payment → receipt)
+2. M-Pesa STK Push success/failure
+3. Split payment scenarios
+4. Inventory deduction on sales
+5. Concurrent order handling
+6. Role-based access control
+7. Real-time kitchen updates
+8. Offline mode handling
+
+---
+
+## Development Phases
+
+### Phase 1: MVP (Weeks 1-2)
+- [ ] Database setup
+- [ ] Authentication system
+- [ ] Basic POS interface
+- [ ] Order creation and management
+- [ ] Cash payment only
+- [ ] Basic menu management
+- [ ] Simple receipt printing
+
+### Phase 2: Core Features (Weeks 3-4)
+- [ ] M-Pesa STK Push integration
+- [ ] Kitchen Display System
+- [ ] Table management
+- [ ] Real-time updates (WebSocket)
+- [ ] Basic inventory tracking
+- [ ] Customer database
+
+### Phase 3: Advanced Features (Weeks 5-6)
+- [ ] Loyalty program
+- [ ] Advanced reports
+- [ ] Staff management
+- [ ] Reservation system
+- [ ] Split payments
+- [ ] Happy hour automation
+
+### Phase 4: Compliance (Week 7)
+- [ ] eTIMS integration
+- [ ] Tax invoice generation
+- [ ] QR code receipts
+- [ ] Z-report generation
+
+### Phase 5: Polish & Deploy (Week 8)
+- [ ] UI/UX refinement
+- [ ] Performance optimization
+- [ ] Production deployment
+- [ ] Staff training materials
+- [ ] Documentation
+
+---
+
+## Implementation Instructions for Replit
+
+1. **Initialize Project:**
+   ```bash
+   npm init -y
+   npm install express pg redis socket.io bcrypt jsonwebtoken axios cors dotenv
+   npm install -D typescript @types/node @types/express nodemon
+   ```
+
+2. **Create Database:**
+   - Use Replit's PostgreSQL database
+   - Run all CREATE TABLE statements from schema
+   - Create indexes on foreign keys
+
+3. **Project Structure:**
+   ```
+   /backend
+     /src
+       /controllers
+       /models
+       /routes
+       /middleware
+       /services
+       /utils
+       server.ts
+   /frontend
+     /src
+       /components
+       /pages
+       /contexts
+       /hooks
+       /services
+       /utils
+       App.tsx
+       main.tsx
+   ```
+
+4. **Start Development:**
+   - Backend: `npm run dev` (nodemon)
+   - Frontend: `npm run dev` (Vite)
+   - Test M-Pesa with sandbox first
+
+5. **Build Complete Features:**
+   - Implement all API endpoints listed above
+   - Build frontend with all pages/routes
+   - Connect WebSocket for real-time features
+   - Test thoroughly before deployment
+
+---
+
+## Success Criteria
+
+The system is complete when:
+1. ✅ Users can log in with role-based access
+2. ✅ Waiters can take orders and send to kitchen
+3. ✅ Kitchen staff sees orders in real-time
+4. ✅ Cashiers can process cash and M-Pesa payments
+5. ✅ M-Pesa STK Push works end-to-end
+6. ✅ Receipts print with all details
+7. ✅ Inventory tracks stock levels
+8. ✅ Low stock alerts work
+9. ✅ Reports show accurate sales data
+10. ✅ System handles 50+ concurrent users
+11. ✅ eTIMS invoices submit to KRA successfully
+12. ✅ All payments reconcile correctly
+
+**Build this system completely with all features functional. Good luck!**
